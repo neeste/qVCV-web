@@ -49,6 +49,10 @@ let pendingLaunchTarget = null; /* "PRACTICE" | "GRADED" | null */
 let isPaused = false;
 let pendingTimerId = null;
 
+const ACTIVE_SESSION_STORAGE_KEY = "qVCV_active_session_v1";
+const COMPLETED_RUNS_STORAGE_KEY = "qVCV_completed_runs_v1";
+const COMPLETED_RUNS_MAX = 25;
+
 let currentQueue = [];
 let currentTrialSpec = null;
 let adaptiveTracker = null;
@@ -59,6 +63,17 @@ let lastSessionSummary = null;
 let heatmapView = "counts"; /* "counts" | "pct" */
 let isWaitingForAudio = false;
 let stimOffsetTimestampMs = null;
+let hasDownloadedCurrentRun = true;
+let currentRunDateTimeStr = null;
+let currentRunBackupId = null;
+
+/* Separate 10-frequency Setup audiogram buffers per ear so Left/Right runs never cross-contaminate */
+let audiogramsByEar = {
+    Left: new Array(10).fill(""),
+    Right: new Array(10).fill(""),
+    Both: new Array(10).fill("")
+};
+let lastAudParticipantId = "";
 
 // Progress tracking
 let totalPhaseTrials = 0;
@@ -95,6 +110,7 @@ const progressBar = document.getElementById("test-progress");
 const currentTrialSpan = document.getElementById("trial-current");
 const totalTrialSpan = document.getElementById("trial-total");
 const calibRadios = document.getElementsByName("calib-source");
+const participantInput = document.getElementById("participant-id");
 const earSelect = document.getElementById("test-ear");
 const condSelect = document.getElementById("test-condition");
 const modeSelect = document.getElementById("test-mode");
@@ -102,8 +118,18 @@ const modeHint = document.getElementById("mode-hint");
 const includePracticeChk = document.getElementById("include-practice");
 const qcBanner = document.getElementById("practice-qc-banner");
 const audGridEl = document.getElementById("audiogram-grid");
+const audSummaryEl = document.getElementById("audiogram-summary");
+const audEarNoteEl = document.getElementById("aud-ear-note");
+const clearAudBtn = document.getElementById("clear-aud-btn");
 const hmCountsBtn = document.getElementById("hm-counts-btn");
 const hmPctBtn = document.getElementById("hm-pct-btn");
+const resumeBanner = document.getElementById("resume-banner");
+const resumeBannerText = document.getElementById("resume-banner-text");
+const resumeSavedBtn = document.getElementById("resume-saved-btn");
+const discardSavedBtn = document.getElementById("discard-saved-btn");
+const savedRunsBox = document.getElementById("saved-runs-box");
+const savedRunsSelect = document.getElementById("saved-runs-select");
+const redownloadSavedBtn = document.getElementById("redownload-saved-btn");
 
 // Dialog Elements
 const instructionsModal = document.getElementById("instructions-modal");
@@ -119,13 +145,70 @@ const resumeTestBtn = document.getElementById("resume-test-btn");
 const restartTestBtn = document.getElementById("restart-test-btn");
 const abortSetupBtn = document.getElementById("abort-setup-btn");
 
-/* Build Optional 10-Frequency Audiogram Inputs */
+/* Build Optional 10-Frequency Audiogram Inputs (Stored Separately Per Ear) */
+function getActiveAudEarKey() {
+    const v = earSelect.value;
+    if (v === "Left" || v === "Right" || v === "Both") return v;
+    return "Right";
+}
+
+function resetAllEarAudiograms() {
+    audiogramsByEar = {
+        Left: new Array(10).fill(""),
+        Right: new Array(10).fill(""),
+        Both: new Array(10).fill("")
+    };
+}
+
+function syncAudiogramSummaryLabel() {
+    const ear = earSelect.value;
+    const key = getActiveAudEarKey();
+    const filled = (audiogramsByEar[key] || []).filter(v => String(v).trim() !== "" && Number.isFinite(Number(v))).length;
+    const countTag = filled > 0 ? ` [${filled} pts]` : "";
+    if (audSummaryEl) {
+        audSummaryEl.textContent = ear
+            ? `Optional: Pure-Tone Audiogram — ${ear} Ear (dB HL)${countTag}`
+            : `Optional: Pure-Tone Audiogram (Select Test Ear First)`;
+    }
+    if (audEarNoteEl) {
+        audEarNoteEl.textContent = ear
+            ? `Editing ${ear} Ear thresholds (0.5–4 kHz is sufficient). Switching Test Ear swaps to that ear's audiogram.`
+            : `Select Test Ear above, then enter known thresholds to split Audibility Loss from Suprathreshold Clarity.`;
+    }
+}
+
+function loadActiveEarAudiogramIntoInputs() {
+    const key = getActiveAudEarKey();
+    const arr = audiogramsByEar[key] || new Array(10).fill("");
+    audGridEl.querySelectorAll("input").forEach(inp => {
+        const idx = Number(inp.dataset.fidx);
+        inp.value = earSelect.value ? (arr[idx] ?? "") : "";
+        inp.disabled = !earSelect.value;
+    });
+    syncAudiogramSummaryLabel();
+}
+
+function saveInputsIntoActiveEarAudiogram() {
+    if (!earSelect.value) return;
+    const key = getActiveAudEarKey();
+    if (!audiogramsByEar[key]) audiogramsByEar[key] = new Array(10).fill("");
+    audGridEl.querySelectorAll("input").forEach(inp => {
+        const idx = Number(inp.dataset.fidx);
+        audiogramsByEar[key][idx] = inp.value.trim();
+    });
+    syncAudiogramSummaryLabel();
+}
+
 audFreqLabels.forEach((lbl, idx) => {
     const cell = document.createElement("div");
     cell.className = "aud-cell";
     cell.innerHTML = `<span>${lbl} Hz</span><input type="number" min="-10" max="120" step="5" data-fidx="${idx}" placeholder="--">`;
+    const inp = cell.querySelector("input");
+    inp.addEventListener("input", saveInputsIntoActiveEarAudiogram);
+    inp.addEventListener("change", saveInputsIntoActiveEarAudiogram);
     audGridEl.appendChild(cell);
 });
+loadActiveEarAudiogramIntoInputs();
 
 function resetConfusionMatrix() {
     confusionMatrix = {};
@@ -160,8 +243,29 @@ modeSelect.addEventListener("change", () => {
 });
 
 earSelect.addEventListener("change", () => {
+    earSelect.classList.remove("input-error");
+    loadActiveEarAudiogramIntoInputs();
     applyEarRouting();
 });
+
+participantInput.addEventListener("change", () => {
+    const newId = participantInput.value.trim();
+    if (lastAudParticipantId && newId && newId !== lastAudParticipantId) {
+        /* Clear previous participant's optional Setup audiograms when switching subjects */
+        resetAllEarAudiograms();
+        loadActiveEarAudiogramIntoInputs();
+        includePracticeChk.checked = true;
+    }
+    if (newId) lastAudParticipantId = newId;
+});
+
+if (clearAudBtn) {
+    clearAudBtn.addEventListener("click", () => {
+        if (!earSelect.value) return;
+        audiogramsByEar[getActiveAudEarKey()] = new Array(10).fill("");
+        loadActiveEarAudiogramIntoInputs();
+    });
+}
 
 calibRadios.forEach(radio => {
     radio.addEventListener("change", () => {
@@ -183,7 +287,37 @@ calibBtn.addEventListener("click", () => {
 startBtn.addEventListener("click", () => requestPhaseStart(false));
 repeatPracticeBtn.addEventListener("click", () => requestPhaseStart(true));
 downloadBtn.addEventListener("click", downloadCSV);
-newRunBtn.addEventListener("click", () => returnToSetupKeepSettings(true));
+newRunBtn.addEventListener("click", () => {
+    if (state === "FINISHED" && !hasDownloadedCurrentRun) {
+        const proceed = window.confirm(
+            "You haven't clicked 'Download CSV Results' for this run yet.\n" +
+            "(A backup copy is saved under Completed Runs on Setup.)\n\n" +
+            "Return to Setup without downloading now?"
+        );
+        if (!proceed) return;
+    }
+    returnToSetupKeepSettings(true);
+});
+
+if (resumeSavedBtn) {
+    resumeSavedBtn.addEventListener("click", resumeSavedSession);
+}
+if (discardSavedBtn) {
+    discardSavedBtn.addEventListener("click", () => {
+        clearActiveSessionStorage();
+        checkResumeBanner();
+    });
+}
+if (redownloadSavedBtn) {
+    redownloadSavedBtn.addEventListener("click", redownloadSelectedSavedRun);
+}
+
+window.addEventListener("beforeunload", (e) => {
+    if ((state === "GRADED" && trialResults.length > 0) || (state === "FINISHED" && !hasDownloadedCurrentRun)) {
+        e.preventDefault();
+        e.returnValue = "";
+    }
+});
 
 /* Instructions Modal Events */
 instructionsOkBtn.addEventListener("click", confirmInstructionsAndLaunch);
@@ -200,6 +334,7 @@ restartTestBtn.addEventListener("click", restartFromTrialOneKeepSettings);
 abortSetupBtn.addEventListener("click", () => {
     if (pauseModal.open) pauseModal.close();
     isPaused = false;
+    clearActiveSessionStorage();
     returnToSetupKeepSettings(false);
 });
 pauseModal.addEventListener("cancel", (e) => {
@@ -384,13 +519,15 @@ async function preloadBuffersForRun(mode, withPractice) {
 }
 
 /* Mix clear 60-dB-SNR token + circular random LTASS slice at target SNR (dB) */
-function buildMixedAdaptiveBuffer(clearBuf, noiseBuf, snrDb) {
+function buildMixedAdaptiveBuffer(clearBuf, noiseBuf, snrDb, explicitOffset) {
     const sr = clearBuf.sampleRate;
     const len = clearBuf.length;
     const speech = clearBuf.getChannelData(0);
     const noise = noiseBuf.getChannelData(0);
     const nLen = noise.length;
-    const offset = Math.floor(Math.random() * nLen);
+    const offset = (explicitOffset !== null && explicitOffset !== undefined && Number.isFinite(Number(explicitOffset)))
+        ? (((Math.round(Number(explicitOffset)) % nLen) + nLen) % nLen)
+        : Math.floor(Math.random() * nLen);
 
     /* 10-ms raised-cosine onset/offset ramp on noise with exact RMS power compensation */
     const rampSamples = Math.min(Math.round(0.010 * sr), Math.floor(len / 4));
@@ -424,12 +561,25 @@ function buildMixedAdaptiveBuffer(clearBuf, noiseBuf, snrDb) {
         const lim = 0.98 / peak;
         for (let i = 0; i < len; i++) out[i] *= lim;
     }
-    return mixed;
+    return { buffer: mixed, offset };
+}
+
+function requireTestEarSelected(actionDesc) {
+    if (!earSelect.value) {
+        earSelect.classList.add("input-error");
+        earSelect.focus();
+        statusMsg.innerHTML =
+            `<strong style="color:#991b1b;">Please select Test Ear (Left or Right) before ${actionDesc}.</strong>`;
+        return false;
+    }
+    earSelect.classList.remove("input-error");
+    return true;
 }
 
 /* --- CALIBRATION --- */
 
 async function startCalibration() {
+    if (!requireTestEarSelected("playing calibration audio")) return;
     ensureAudioGraph();
     const selectedSource = document.querySelector('input[name="calib-source"]:checked').value;
 
@@ -488,16 +638,19 @@ function stopCalibration() {
 
 /* --- INSTRUCTIONS POP-UP MODAL & PHASE START --- */
 
-function readOptionalAudiogram() {
-    const vals = new Array(10).fill(null);
-    let count = 0;
-    audGridEl.querySelectorAll("input").forEach(inp => {
-        const raw = inp.value.trim();
-        if (raw !== "" && Number.isFinite(Number(raw))) {
-            vals[Number(inp.dataset.fidx)] = Number(raw);
-            count++;
-        }
+function readOptionalAudiogramArray10() {
+    saveInputsIntoActiveEarAudiogram();
+    const key = getActiveAudEarKey();
+    const rawArr = audiogramsByEar[key] || new Array(10).fill("");
+    return rawArr.map(v => {
+        const s = String(v ?? "").trim();
+        return (s !== "" && Number.isFinite(Number(s))) ? Number(s) : null;
     });
+}
+
+function readOptionalAudiogram() {
+    const vals = readOptionalAudiogramArray10();
+    const count = vals.filter(v => v !== null).length;
     return count >= 2 ? vals : null;
 }
 
@@ -584,6 +737,11 @@ function confirmInstructionsAndLaunch() {
 }
 
 async function requestPhaseStart(repeatPractice) {
+    if (!requireTestEarSelected("beginning the test")) return;
+    saveInputsIntoActiveEarAudiogram();
+    const curPid = participantInput.value.trim();
+    if (curPid) lastAudParticipantId = curPid;
+
     ensureAudioGraph();
     stopCalibration();
 
@@ -591,6 +749,7 @@ async function requestPhaseStart(repeatPractice) {
         currentMode = modeSelect.value;
         const doPractice = repeatPractice ? true : includePracticeChk.checked;
         currentRunUsedPractice = doPractice;
+        if (resumeBanner) resumeBanner.classList.add("hidden");
 
         startBtn.disabled = true;
         const prevText = startBtn.innerText;
@@ -641,6 +800,7 @@ function beginPracticePhase() {
     totalPhaseTrials = currentQueue.length;
     currentTrialNumber = 0;
     updateProgressUI();
+    persistActiveSession();
     advanceToNextTrial();
 }
 
@@ -650,6 +810,9 @@ function beginGradedPhase() {
     isPaused = false;
     state = "GRADED";
     trialResults = [];
+    hasDownloadedCurrentRun = false;
+    currentRunDateTimeStr = null;
+    currentRunBackupId = null;
     resetConfusionMatrix();
 
     const isAdaptive = currentMode !== "standard_100";
@@ -673,6 +836,7 @@ function beginGradedPhase() {
     totalPhaseTrials = currentQueue.length;
     currentTrialNumber = 0;
     updateProgressUI();
+    persistActiveSession();
     advanceToNextTrial();
 }
 
@@ -711,12 +875,14 @@ function restartFromTrialOneKeepSettings() {
     isPaused = false;
     clearPendingTimer();
     stopActiveTrialAudio();
+    clearActiveSessionStorage();
     resetButtons();
 
     /* Restart from the beginning of the run (Practice if enabled on this run, else Graded) with all settings intact */
     state = "IDLE";
     practiceResults = [];
     trialResults = [];
+    hasDownloadedCurrentRun = true;
     resetConfusionMatrix();
     openInstructionsModal(currentRunUsedPractice ? "PRACTICE" : "GRADED");
 }
@@ -729,6 +895,7 @@ function returnToSetupKeepSettings(completedRun) {
     isPaused = false;
     pendingLaunchTarget = null;
     state = "IDLE";
+    hasDownloadedCurrentRun = true;
 
     resultsArea.classList.add("hidden");
     interfaceDiv.classList.add("hidden");
@@ -739,7 +906,7 @@ function returnToSetupKeepSettings(completedRun) {
     setupArea.classList.remove("hidden");
     phaseTitle.innerText = "qVCV Test";
     statusMsg.innerText = completedRun
-        ? "Ready for next run. Participant and protocol settings are preserved."
+        ? "Ready for next run. Participant and protocol settings are preserved (select next Test Ear if switching ears)."
         : "Test stopped. All participant and protocol settings are preserved.";
     startBtn.innerText = "Step 2: Ready to Begin Test";
     startBtn.classList.remove("hidden");
@@ -747,6 +914,9 @@ function returnToSetupKeepSettings(completedRun) {
     if (completedRun && practiceResults.length >= 5) {
         includePracticeChk.checked = false;
     }
+    loadActiveEarAudiogramIntoInputs();
+    refreshSavedRunsDropdown();
+    checkResumeBanner();
 }
 
 /* --- TRIAL PRESENTATION & RESPONSE HANDLING --- */
@@ -780,6 +950,7 @@ function advanceToNextTrial() {
         spec.stimulus = `VCV_a${spec.consonant.toLowerCase()}a_${spec.tokenIdx + 1}_${snrTag}.wav`;
     }
     currentTrialSpec = spec;
+    persistActiveSession();
     playCurrentTrialSpec(450);
 }
 
@@ -799,12 +970,19 @@ function playCurrentTrialSpec(delayMs) {
 
             if (state === "PRACTICE") {
                 playBuf = await loadAudioBuffer("Stimuli/practice/" + spec.clearFile);
+                spec.noiseOffset = null;
             } else if (adaptiveTracker) {
                 const clearBuf = await loadAudioBuffer("Stimuli/practice/" + spec.clearFile);
                 const noiseBuf = await loadAudioBuffer("Stimuli/ltass_noise.wav");
-                playBuf = buildMixedAdaptiveBuffer(clearBuf, noiseBuf, spec.snrDb);
+                const mixedRes = buildMixedAdaptiveBuffer(clearBuf, noiseBuf, spec.snrDb, spec.noiseOffset);
+                playBuf = mixedRes.buffer;
+                if (spec.noiseOffset === undefined || spec.noiseOffset === null) {
+                    spec.noiseOffset = mixedRes.offset;
+                    persistActiveSession();
+                }
             } else {
                 playBuf = await loadAudioBuffer("Stimuli/test/" + spec.stimulus);
+                spec.noiseOffset = null;
             }
 
             if (isPaused) return;
@@ -850,6 +1028,8 @@ function handleResponse(selected) {
             rtMs,
             correct: isCorrect
         });
+        currentTrialSpec = null;
+        persistActiveSession();
         document.querySelectorAll(".consonant-btn").forEach(btn => {
             if (btn.dataset.consonant === actual) {
                 btn.classList.add("correct-highlight");
@@ -881,12 +1061,15 @@ function handleResponse(selected) {
             target: actual,
             response: selected,
             snrDb: currentTrialSpec.snrDb,
+            noiseOffset: currentTrialSpec.noiseOffset ?? null,
             rtMs,
             correct: isCorrect,
             runningLossDb,
             runningSeDb
         });
         confusionMatrix[actual][selected]++;
+        currentTrialSpec = null;
+        persistActiveSession();
         clearPendingTimer();
         pendingTimerId = setTimeout(() => {
             pendingTimerId = null;
@@ -927,16 +1110,22 @@ function endPhase() {
 
         startBtn.innerText = `Step 3: Begin Graded Test (${nTest} Trials)`;
         startBtn.classList.remove("hidden");
+        persistActiveSession();
     } else if (state === "GRADED") {
         state = "FINISHED";
+        clearActiveSessionStorage();
+        hasDownloadedCurrentRun = false;
+        currentRunDateTimeStr = buildNowDateTimeStamp();
+
         phaseTitle.innerText = "Test Complete";
-        const ear = earSelect.value;
+        const ear = earSelect.value || "Right";
         const cond = condSelect.value;
-        const pId = document.getElementById("participant-id").value.trim() || "UNKNOWN";
+        const pId = participantInput.value.trim() || "UNKNOWN";
         statusMsg.innerText = `Participant: ${pId} \u00b7 Ear: ${ear} \u00b7 Condition: ${cond}`;
         resultsArea.classList.remove("hidden");
         renderClinicalSummary();
         renderHeatmap();
+        archiveCompletedRunBackup();
     }
 }
 
@@ -1094,46 +1283,26 @@ function renderHeatmap() {
     container.innerHTML = html;
 }
 
-/* --- CSV EXPORT (Date + HHMM Timestamp on Both Fixed & Adaptive Runs) --- */
+/* --- CSV EXPORT & BROWSER CRASH-RECOVERY / COMPLETED-RUNS BACKUP --- */
 
-function downloadCSV() {
-    let pId = document.getElementById("participant-id").value.trim() || "UNKNOWN";
-    pId = pId.replace(/[^A-Za-z0-9_-]/g, "");
-    const earFull = earSelect.value;
-    const earCode = earFull.charAt(0); /* L, R, or B */
-    const cond = condSelect.value;     /* Unaided or Aided */
-
-    const finalLossStr = (lastSessionSummary && Number.isFinite(lastSessionSummary.globalSnrLossDb))
-        ? lastSessionSummary.globalSnrLossDb.toFixed(3)
-        : "";
-
-    const rows = [
-        "Trial,Phase,Stimulus,Target,Response,Target_SNR_dB,RT_ms,Running_SNR_Loss_dB,Running_SE_dB,Final_SNR_Loss_dB,Mode,Condition,Ear"
-    ];
-
-    practiceResults.forEach((r, idx) => {
-        const rt = r.rtMs !== null ? r.rtMs : "";
-        rows.push(
-            `${idx + 1},Practice,${r.stimulus},${r.target},${r.response},60,${rt},,,,${currentMode},${cond},${earFull}`
-        );
-    });
-
-    trialResults.forEach((r, idx) => {
-        const rt = r.rtMs !== null ? r.rtMs : "";
-        const runLoss = r.runningLossDb !== null && Number.isFinite(r.runningLossDb) ? r.runningLossDb.toFixed(3) : "";
-        const runSe = r.runningSeDb !== null && Number.isFinite(r.runningSeDb) ? r.runningSeDb.toFixed(3) : "";
-        rows.push(
-            `${idx + 1},Graded,${r.stimulus},${r.target},${r.response},${r.snrDb},${rt},${runLoss},${runSe},${finalLossStr},${currentMode},${cond},${earFull}`
-        );
-    });
-
+function buildNowDateTimeStamp() {
     const date = new Date();
     const yyyy = date.getFullYear();
     const mm = String(date.getMonth() + 1).padStart(2, "0");
     const dd = String(date.getDate()).padStart(2, "0");
     const hh = String(date.getHours()).padStart(2, "0");
     const min = String(date.getMinutes()).padStart(2, "0");
-    const dateTimeStr = `${yyyy}${mm}${dd}_${hh}${min}`;
+    return `${yyyy}${mm}${dd}_${hh}${min}`;
+}
+
+function buildCurrentRunCsvArtifact() {
+    let pId = participantInput.value.trim() || "UNKNOWN";
+    pId = pId.replace(/[^A-Za-z0-9_-]/g, "") || "UNKNOWN";
+    const earFull = earSelect.value || "Right";
+    const earCode = earFull.charAt(0); /* L, R, or B */
+    const cond = condSelect.value;     /* Unaided or Aided */
+    const dateTimeStr = currentRunDateTimeStr || buildNowDateTimeStamp();
+    currentRunDateTimeStr = dateTimeStr;
 
     /* Include date + HHMM timestamp on ALL tests (both Fixed Standard and Adaptive):
      *   Standard Unaided : qVCV_NH001_L_20261119_1105.csv
@@ -1146,7 +1315,22 @@ function downloadCSV() {
     const extraTag = tagParts.length > 0 ? `_${tagParts.join("_")}` : "";
     const filename = `qVCV_${pId}_${earCode}${extraTag}_${dateTimeStr}.csv`;
 
-    const blob = new Blob([rows.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" });
+    const csvText = window.QVCVEngine.formatSessionCsv({
+        practiceResults,
+        trialResults,
+        summary: lastSessionSummary,
+        mode: currentMode,
+        condition: cond,
+        ear: earFull,
+        presentationSplDb: 60,
+        audiogramHL: readOptionalAudiogramArray10()
+    });
+
+    return { filename, csvText, pId, earFull, earCode, cond, dateTimeStr };
+}
+
+function triggerCsvDownload(filename, csvText) {
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -1156,3 +1340,263 @@ function downloadCSV() {
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
+
+function downloadCSV() {
+    const art = buildCurrentRunCsvArtifact();
+    hasDownloadedCurrentRun = true;
+    markCompletedRunDownloaded(currentRunBackupId);
+    triggerCsvDownload(art.filename, art.csvText);
+}
+
+function persistActiveSession() {
+    try {
+        if (state !== "PRACTICE" && state !== "PRACTICE_DONE" && state !== "GRADED") {
+            localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+            return;
+        }
+        saveInputsIntoActiveEarAudiogram();
+        const payload = {
+            version: 1,
+            savedAtIso: new Date().toISOString(),
+            participantId: participantInput.value.trim(),
+            ear: earSelect.value,
+            condition: condSelect.value,
+            mode: currentMode,
+            usedPractice: currentRunUsedPractice,
+            state,
+            currentTrialNumber,
+            totalPhaseTrials,
+            currentTrialSpec,
+            currentQueue,
+            practiceResults,
+            trialResults,
+            confusionMatrix,
+            audiogramsByEar
+        };
+        localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    } catch (_) {
+        /* Ignore storage quota errors */
+    }
+}
+
+function clearActiveSessionStorage() {
+    try {
+        localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    } catch (_) {}
+}
+
+function checkResumeBanner() {
+    if (!resumeBanner || !resumeBannerText) return;
+    try {
+        const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+        if (!raw) {
+            resumeBanner.classList.add("hidden");
+            return;
+        }
+        const saved = JSON.parse(raw);
+        if (!saved || (saved.state !== "PRACTICE" && saved.state !== "PRACTICE_DONE" && saved.state !== "GRADED")) {
+            resumeBanner.classList.add("hidden");
+            return;
+        }
+        const pId = saved.participantId || "UNKNOWN";
+        const ear = saved.ear || "Right";
+        const modeLbl = saved.mode === "adaptive_50"
+            ? "Adaptive-50"
+            : saved.mode === "adaptive_100"
+                ? "Adaptive-100"
+                : "Fixed-100";
+        const progStr = saved.state === "PRACTICE_DONE"
+            ? "Practice Complete — ready for Graded Test"
+            : `${saved.state === "PRACTICE" ? "Practice" : "Graded"} Trial ${Math.max(1, saved.currentTrialNumber || 1)} of ${saved.totalPhaseTrials || 50}`;
+        resumeBannerText.innerHTML =
+            `<strong>Interrupted session saved:</strong> ${pId} (${ear} Ear, ${saved.condition || "Unaided"}, ${modeLbl}) &mdash; ${progStr}`;
+        resumeBanner.classList.remove("hidden");
+    } catch (_) {
+        resumeBanner.classList.add("hidden");
+    }
+}
+
+async function resumeSavedSession() {
+    try {
+        const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (!saved) return;
+
+        participantInput.value = saved.participantId || "";
+        lastAudParticipantId = participantInput.value.trim();
+        if (saved.ear) earSelect.value = saved.ear;
+        if (saved.condition) condSelect.value = saved.condition;
+        if (saved.mode) {
+            modeSelect.value = saved.mode;
+            modeHint.textContent = MODE_DESCRIPTIONS[saved.mode] || "";
+        }
+        currentMode = saved.mode || "standard_100";
+        currentRunUsedPractice = Boolean(saved.usedPractice);
+        includePracticeChk.checked = currentRunUsedPractice;
+        if (saved.audiogramsByEar && typeof saved.audiogramsByEar === "object") {
+            audiogramsByEar = {
+                Left: Array.isArray(saved.audiogramsByEar.Left) ? saved.audiogramsByEar.Left.slice(0, 10) : new Array(10).fill(""),
+                Right: Array.isArray(saved.audiogramsByEar.Right) ? saved.audiogramsByEar.Right.slice(0, 10) : new Array(10).fill(""),
+                Both: Array.isArray(saved.audiogramsByEar.Both) ? saved.audiogramsByEar.Both.slice(0, 10) : new Array(10).fill("")
+            };
+        }
+        loadActiveEarAudiogramIntoInputs();
+
+        ensureAudioGraph();
+        stopCalibration();
+        await preloadBuffersForRun(currentMode, currentRunUsedPractice || saved.state === "PRACTICE");
+
+        practiceResults = Array.isArray(saved.practiceResults) ? saved.practiceResults : [];
+        trialResults = Array.isArray(saved.trialResults) ? saved.trialResults : [];
+        resetConfusionMatrix();
+        if (saved.confusionMatrix && typeof saved.confusionMatrix === "object") {
+            stimuliConsonants.forEach(s => {
+                displayConsonants.forEach(r => {
+                    confusionMatrix[s][r] = Number(saved.confusionMatrix[s]?.[r] || 0);
+                });
+            });
+        }
+        currentQueue = Array.isArray(saved.currentQueue) ? saved.currentQueue : [];
+        currentTrialSpec = saved.currentTrialSpec || null;
+        totalPhaseTrials = Number(saved.totalPhaseTrials) || 50;
+        currentTrialNumber = Number(saved.currentTrialNumber) || 0;
+        hasDownloadedCurrentRun = false;
+        isPaused = false;
+
+        if (resumeBanner) resumeBanner.classList.add("hidden");
+
+        if (saved.state === "PRACTICE_DONE") {
+            state = "PRACTICE";
+            appContainer.classList.remove("two-column-mode");
+            setupArea.classList.add("hidden");
+            endPhase();
+            return;
+        }
+
+        state = saved.state === "PRACTICE" ? "PRACTICE" : "GRADED";
+        if (state === "GRADED" && currentMode !== "standard_100") {
+            adaptiveTracker = window.QVCVEngine.createAdaptiveTracker();
+            adaptiveTracker.restoreFromTrials(trialResults);
+        } else {
+            adaptiveTracker = null;
+        }
+
+        appContainer.classList.remove("two-column-mode");
+        setupArea.classList.add("hidden");
+        qcBanner.classList.add("hidden");
+        startBtn.classList.add("hidden");
+        repeatPracticeBtn.classList.add("hidden");
+        resultsArea.classList.add("hidden");
+        interfaceDiv.classList.remove("hidden");
+
+        const isAdaptive = currentMode !== "standard_100";
+        phaseTitle.innerText = state === "PRACTICE"
+            ? "Practice Phase"
+            : (isAdaptive ? `Graded Test Phase (Adaptive-SNR, ${totalPhaseTrials} Trials)` : "Graded Test Phase (Standard, 100 Trials)");
+        statusMsg.innerHTML = state === "PRACTICE"
+            ? "Listen to the stimulus and select the consonant you heard.<br>If you\u2019re unsure, take your best guess."
+            : "Test resumed.<br>Listen to the stimulus and select the consonant you heard, or take your best guess.";
+
+        updateProgressUI();
+        if (currentTrialSpec) {
+            playCurrentTrialSpec(450);
+        } else {
+            advanceToNextTrial();
+        }
+    } catch (err) {
+        console.error("Failed to resume session:", err);
+        clearActiveSessionStorage();
+        checkResumeBanner();
+    }
+}
+
+function loadCompletedRunsBackup() {
+    try {
+        const raw = localStorage.getItem(COMPLETED_RUNS_STORAGE_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function saveCompletedRunsList(list) {
+    for (let keep = Math.min(list.length, COMPLETED_RUNS_MAX); keep >= 1; keep--) {
+        try {
+            localStorage.setItem(COMPLETED_RUNS_STORAGE_KEY, JSON.stringify(list.slice(0, keep)));
+            return;
+        } catch (_) {}
+    }
+}
+
+function archiveCompletedRunBackup() {
+    const art = buildCurrentRunCsvArtifact();
+    const backupId = `${art.filename}_${Date.now()}`;
+    currentRunBackupId = backupId;
+    const modeShort = currentMode === "adaptive_50" ? "ADP50" : currentMode === "adaptive_100" ? "ADP100" : "STD100";
+    const lossTxt = lastSessionSummary && Number.isFinite(lastSessionSummary.globalSnrLossDb)
+        ? `${fmtSignedDb(lastSessionSummary.globalSnrLossDb)} dB`
+        : "--";
+    const entry = {
+        id: backupId,
+        filename: art.filename,
+        csvText: art.csvText,
+        label: `${art.pId} (${art.earCode}, ${art.cond}, ${modeShort}) • ${lossTxt} • ${art.dateTimeStr}`,
+        downloaded: false
+    };
+    const all = loadCompletedRunsBackup().filter(x => x && x.filename !== art.filename);
+    all.unshift(entry);
+    saveCompletedRunsList(all);
+    refreshSavedRunsDropdown();
+}
+
+function markCompletedRunDownloaded(backupId) {
+    if (!backupId) return;
+    const all = loadCompletedRunsBackup();
+    let changed = false;
+    for (const item of all) {
+        if (item && item.id === backupId) {
+            item.downloaded = true;
+            changed = true;
+        }
+    }
+    if (changed) {
+        saveCompletedRunsList(all);
+        refreshSavedRunsDropdown();
+    }
+}
+
+function refreshSavedRunsDropdown() {
+    if (!savedRunsBox || !savedRunsSelect) return;
+    const all = loadCompletedRunsBackup();
+    if (all.length === 0) {
+        savedRunsBox.classList.add("hidden");
+        savedRunsSelect.innerHTML = "";
+        return;
+    }
+    savedRunsBox.classList.remove("hidden");
+    savedRunsSelect.innerHTML = "";
+    all.forEach((item, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = (item.downloaded ? "" : "[Unsaved CSV] ") + (item.label || item.filename);
+        savedRunsSelect.appendChild(opt);
+    });
+}
+
+function redownloadSelectedSavedRun() {
+    if (!savedRunsSelect) return;
+    const idx = Number(savedRunsSelect.value);
+    const all = loadCompletedRunsBackup();
+    const picked = all[idx];
+    if (!picked || !picked.csvText) return;
+    picked.downloaded = true;
+    saveCompletedRunsList(all);
+    refreshSavedRunsDropdown();
+    triggerCsvDownload(picked.filename || "qVCV_backup.csv", picked.csvText);
+}
+
+/* Initialize Setup recovery banner & saved-runs backup list */
+refreshSavedRunsDropdown();
+checkResumeBanner();

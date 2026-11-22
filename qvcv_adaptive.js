@@ -370,9 +370,21 @@
       return computeGlobalStats();
     }
 
+    function restoreFromTrials(savedTrials) {
+      if (!Array.isArray(savedTrials)) return computeGlobalStats();
+      for (let i = 0; i < savedTrials.length; i++) {
+        const t = savedTrials[i];
+        if (!t || !Number.isFinite(Number(t.consonantIdx)) || !Number.isFinite(Number(t.snrDb))) continue;
+        updateWithTrial(Number(t.consonantIdx), Number(t.tokenIdx) || 0, Number(t.snrDb), Boolean(t.correct));
+      }
+      return computeGlobalStats();
+    }
+
     return {
       selectSnrForConsonant,
       updateWithTrial,
+      restoreFromTrials,
+      getHistory: () => history.map(h => ({ ...h })),
       getThetaHat: () => thetaHat.slice(),
       getThetaSd: () => thetaSd.slice(),
       getPostCov: () => postCov.map(r => r.slice()),
@@ -636,6 +648,67 @@
     };
   }
 
+  /* Compact semicolon-encoded string of entered audiogram points (e.g. "500:15;1000:20;2000:35;4000:50") */
+  function formatAudiogramCompact(rawAud) {
+    if (!Array.isArray(rawAud)) return "";
+    const parts = [];
+    for (let i = 0; i < AUD_FREQS_HZ.length && i < rawAud.length; i++) {
+      const v = rawAud[i];
+      if (v !== null && v !== undefined && String(v).trim() !== "" && Number.isFinite(Number(v))) {
+        parts.push(`${AUD_FREQS_HZ[i]}:${Number(v)}`);
+      }
+    }
+    return parts.join(";");
+  }
+
+  /* Pure CSV builder preserving exact positions of columns 0..12 plus trailing reproducibility metadata */
+  function formatSessionCsv(params) {
+    const practiceResults = params.practiceResults || [];
+    const trialResults = params.trialResults || [];
+    const summary = params.summary || null;
+    const mode = params.mode || "standard_100";
+    const condition = params.condition || "Unaided";
+    const ear = params.ear || "Right";
+    const presentationSplDb = Number.isFinite(Number(params.presentationSplDb)) ? Number(params.presentationSplDb) : 60;
+    const audStr = formatAudiogramCompact(params.audiogramHL);
+
+    const finalLossStr = (summary && Number.isFinite(summary.globalSnrLossDb))
+      ? summary.globalSnrLossDb.toFixed(3)
+      : "";
+    const finalSeStr = (summary && Number.isFinite(summary.globalSeDb))
+      ? summary.globalSeDb.toFixed(3)
+      : "";
+
+    const rows = [
+      "Trial,Phase,Stimulus,Target,Response,Target_SNR_dB,RT_ms,Running_SNR_Loss_dB,Running_SE_dB,Final_SNR_Loss_dB,Mode,Condition,Ear,Final_SE_dB,Presentation_SPL_dB,Noise_Offset_Samples,Audiogram_Hz_dBHL"
+    ];
+
+    practiceResults.forEach((r, idx) => {
+      const rt = r.rtMs !== null && r.rtMs !== undefined ? r.rtMs : "";
+      rows.push(
+        `${idx + 1},Practice,${r.stimulus},${r.target},${r.response},60,${rt},,,,${mode},${condition},${ear},,${presentationSplDb},,${audStr}`
+      );
+    });
+
+    trialResults.forEach((r, idx) => {
+      const rt = r.rtMs !== null && r.rtMs !== undefined ? r.rtMs : "";
+      const runLoss = r.runningLossDb !== null && r.runningLossDb !== undefined && Number.isFinite(r.runningLossDb)
+        ? r.runningLossDb.toFixed(3)
+        : "";
+      const runSe = r.runningSeDb !== null && r.runningSeDb !== undefined && Number.isFinite(r.runningSeDb)
+        ? r.runningSeDb.toFixed(3)
+        : "";
+      const nOff = r.noiseOffset !== null && r.noiseOffset !== undefined && Number.isFinite(r.noiseOffset)
+        ? Math.round(r.noiseOffset)
+        : "";
+      rows.push(
+        `${idx + 1},Graded,${r.stimulus},${r.target},${r.response},${r.snrDb},${rt},${runLoss},${runSe},${finalLossStr},${mode},${condition},${ear},${finalSeStr},${presentationSplDb},${nOff},${audStr}`
+      );
+    });
+
+    return rows.join("\n") + "\n";
+  }
+
   return {
     STIM_CONSONANTS,
     DISP_CONSONANTS,
@@ -651,6 +724,8 @@
     runFullHierarchicalMap,
     predictPptaDbHL,
     computeFeatureTransmissionPct,
-    summarizeSession
+    summarizeSession,
+    formatAudiogramCompact,
+    formatSessionCsv
   };
 });

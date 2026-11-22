@@ -2,3 +2,8 @@
 .env
 __pycache__/
 *.pyc
+sim/clinical_reports/
+sim/poster_assets/
+sim/generate_aas_*.py
+sim/generate_asa_*.py
+

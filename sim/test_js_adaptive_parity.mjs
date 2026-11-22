@@ -144,3 +144,93 @@ console.log(`       Mean % Correct = ${meanPc50.toFixed(1)}% | All-98 Supra RMSE
 if (rmseNhSl50 > 1.1 || meanPc50 < 48 || meanPc50 > 65) {
   throw new Error("Unexpected Adaptive-SNR tracking metrics!");
 }
+
+/* 4. Verify mid-session crash-resume parity & trailing CSV reproducibility columns */
+const trContinuous = QVCVEngine.createAdaptiveTracker();
+const saved25 = [];
+for (let k = 0; k < 25; k++) {
+  const ci = k % 10;
+  const tok = k % 2;
+  const snr = trContinuous.selectSnrForConsonant(ci);
+  const corr = (k % 3) !== 0;
+  const st = trContinuous.updateWithTrial(ci, tok, snr, corr);
+  saved25.push({
+    consonantIdx: ci,
+    tokenIdx: tok,
+    stimulus: `VCV_a${QVCVEngine.STIM_CONSONANTS[ci].toLowerCase()}a_${tok + 1}_${snr >= 0 ? "+" : ""}${snr}SNR.wav`,
+    target: QVCVEngine.STIM_CONSONANTS[ci],
+    response: corr ? QVCVEngine.STIM_CONSONANTS[ci] : "???",
+    snrDb: snr,
+    noiseOffset: 10000 + k * 331,
+    rtMs: 540 + k,
+    correct: corr,
+    runningLossDb: st.nhReferencedShiftDb,
+    runningSeDb: st.globalSeDb
+  });
+}
+const trResumed = QVCVEngine.createAdaptiveTracker();
+trResumed.restoreFromTrials(saved25);
+const thCont = trContinuous.getThetaHat();
+const thRes = trResumed.getThetaHat();
+const sdCont = trContinuous.getThetaSd();
+const sdRes = trResumed.getThetaSd();
+for (let c = 0; c < 10; c++) {
+  if (Math.abs(thCont[c] - thRes[c]) > 1e-12 || Math.abs(sdCont[c] - sdRes[c]) > 1e-12) {
+    throw new Error(`Crash-resume tracker mismatch at consonant ${c}`);
+  }
+  if (trContinuous.selectSnrForConsonant(c) !== trResumed.selectSnrForConsonant(c)) {
+    throw new Error(`Crash-resume next-SNR mismatch at consonant ${c}`);
+  }
+}
+
+const mockCounts = Array.from({ length: 10 }, () => new Array(11).fill(0));
+saved25.forEach(t => { mockCounts[t.consonantIdx][t.correct ? t.consonantIdx : 10]++; });
+const mockAud = [null, 15, null, 20, null, 30, null, 45, null, 60];
+const mockSum = QVCVEngine.summarizeSession({
+  trials: saved25,
+  counts10x11: mockCounts,
+  isAdaptive: true,
+  audiogramHL: mockAud
+});
+const csvOut = QVCVEngine.formatSessionCsv({
+  practiceResults: [{ stimulus: "VCV_aba_1_60SNR.wav", target: "B", response: "B", rtMs: 480 }],
+  trialResults: saved25,
+  summary: mockSum,
+  mode: "adaptive_50",
+  condition: "Unaided",
+  ear: "Right",
+  presentationSplDb: 60,
+  audiogramHL: mockAud
+});
+const csvLines = csvOut.trim().split("\n");
+const colsHdr = csvLines[0].split(",");
+const expectedPrefix = [
+  "Trial", "Phase", "Stimulus", "Target", "Response", "Target_SNR_dB", "RT_ms",
+  "Running_SNR_Loss_dB", "Running_SE_dB", "Final_SNR_Loss_dB", "Mode", "Condition", "Ear"
+];
+expectedPrefix.forEach((h, idx) => {
+  if (colsHdr[idx] !== h) throw new Error(`Broken legacy CSV header at col ${idx}: ${colsHdr[idx]} != ${h}`);
+});
+if (colsHdr[13] !== "Final_SE_dB" || colsHdr[14] !== "Presentation_SPL_dB" || colsHdr[15] !== "Noise_Offset_Samples" || colsHdr[16] !== "Audiogram_Hz_dBHL") {
+  throw new Error("Missing trailing reproducibility columns in CSV!");
+}
+const firstGradedCols = csvLines[2].split(",");
+if (firstGradedCols[15] !== "10000" || firstGradedCols[16] !== "500:15;1000:20;2000:30;4000:45;8000:60") {
+  throw new Error(`Unexpected trailing CSV values: offset=${firstGradedCols[15]}, aud=${firstGradedCols[16]}`);
+}
+console.log("[PASS] Mid-session crash-resume parity & backward-compatible 17-column CSV provenance verified.");
+
+/* 5. Verify DOM ID wiring between index.html and app.js */
+const rootDir = path.join(__dirname, "..");
+const htmlSrc = fs.readFileSync(path.join(rootDir, "index.html"), "utf8");
+const appSrc = fs.readFileSync(path.join(rootDir, "app.js"), "utf8");
+const htmlIds = new Set([...htmlSrc.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+const jsIds = [...appSrc.matchAll(/document\.getElementById\("([^"]+)"\)/g)].map(m => m[1]);
+const missingDom = jsIds.filter(id => !htmlIds.has(id));
+if (missingDom.length > 0) {
+  throw new Error(`Missing DOM IDs in qVCV index.html: ${missingDom.join(", ")}`);
+}
+if (!htmlSrc.includes('<option value="" selected disabled>Select Ear...</option>')) {
+  throw new Error("Expected explicit Select Ear placeholder option in index.html!");
+}
+console.log(`[PASS] DOM wiring verified (${jsIds.length} IDs in app.js matched in index.html; explicit ear selection active).`);

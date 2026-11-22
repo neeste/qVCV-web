@@ -41,6 +41,14 @@
             <p id="status-msg">Welcome to the qVCV Test.</p>
         </div>
 
+        <div id="resume-banner" class="resume-banner hidden">
+            <div id="resume-banner-text" class="resume-banner-text"></div>
+            <div class="resume-banner-actions">
+                <button id="resume-saved-btn" type="button" class="primary-action-btn">Resume Session</button>
+                <button id="discard-saved-btn" type="button" class="secondary-btn">Discard</button>
+            </div>
+        </div>
+
         <div id="setup-area">
             <div id="participant-info">
                 <h3>Participant &amp; Protocol</h3>
@@ -52,6 +60,7 @@
                     <div class="input-group">
                         <label for="test-ear">Test Ear:</label>
                         <select id="test-ear">
+                            <option value="" selected disabled>Select Ear...</option>
                             <option value="Left">Left</option>
                             <option value="Right">Right</option>
                             <option value="Both">Both</option>
@@ -82,10 +91,21 @@
                 </div>
 
                 <details id="audiogram-details" class="audiogram-details">
-                    <summary>Optional: Pure-Tone Audiogram (dB HL)</summary>
-                    <p class="aud-note">Enter known thresholds for Test Ear (even 0.5–4 kHz is sufficient) to separate Audibility Loss from Suprathreshold Clarity Deficit.</p>
+                    <summary id="audiogram-summary">Optional: Pure-Tone Audiogram (dB HL)</summary>
+                    <div class="aud-header-row">
+                        <p id="aud-ear-note" class="aud-note">Stored separately per ear (Left / Right) to split Audibility Loss from Suprathreshold Clarity Deficit.</p>
+                        <button id="clear-aud-btn" type="button" class="mini-btn">Clear Ear</button>
+                    </div>
                     <div id="audiogram-grid" class="audiogram-grid"></div>
                 </details>
+
+                <div id="saved-runs-box" class="saved-runs-box hidden">
+                    <label for="saved-runs-select" class="saved-runs-label">Completed Runs (Browser Backup):</label>
+                    <div class="saved-runs-row">
+                        <select id="saved-runs-select"></select>
+                        <button id="redownload-saved-btn" type="button" class="mini-btn">Re-Download CSV</button>
+                    </div>
+                </div>
             </div>
 
             <div id="calibration-box">

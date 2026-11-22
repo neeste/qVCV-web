@@ -130,6 +130,89 @@ body {
     line-height: 1.35;
 }
 
+.aud-header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+}
+
+.mini-btn {
+    font-size: 12px;
+    padding: 4px 9px;
+    margin: 0;
+    white-space: nowrap;
+    border-radius: 4px;
+    border: 1px solid #b8b89a;
+    background: #fffef6;
+    color: #4a4a32;
+    font-weight: bold;
+}
+
+.saved-runs-box {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px dotted #c9c9a0;
+    font-size: 12.5px;
+}
+
+.saved-runs-label {
+    display: block;
+    font-weight: bold;
+    color: #4a4a32;
+    margin-bottom: 5px;
+}
+
+.saved-runs-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.saved-runs-row select {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 7px;
+    border: 1px solid #c9c9a0;
+    border-radius: 4px;
+    font-size: 12.5px;
+    background: #fff;
+    color: #333;
+}
+
+.resume-banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: #e6f4ff;
+    border: 1px solid #7ab8eb;
+    border-radius: 6px;
+    padding: 10px 14px;
+    margin: 0 0 14px 0;
+    text-align: left;
+    color: #0b3d66;
+    font-size: 14px;
+}
+
+.resume-banner-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.resume-banner-actions button {
+    font-size: 13.5px;
+    padding: 6px 12px;
+    margin: 0;
+}
+
+.input-error {
+    border-color: #c92a2a !important;
+    background-color: #fff5f5 !important;
+}
+
 .audiogram-grid {
     display: grid;
     grid-template-columns: repeat(5, 1fr);
@@ -547,11 +630,17 @@ th {
     grid-template-columns: 1.15fr 1fr;
     grid-template-areas: 
         "title instructions"
+        "banner banner"
         "participant calibration"
         "participant controls";
     gap: 10px 34px;
     align-items: start;
     text-align: left;
+}
+
+#app-container.two-column-mode #resume-banner {
+    grid-area: banner;
+    margin: 0 0 4px 0;
 }
 
 #app-container.two-column-mode #setup-area {
