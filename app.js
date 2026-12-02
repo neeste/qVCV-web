@@ -42,6 +42,9 @@ const MODE_DESCRIPTIONS = {
     adaptive_100: "High-precision 1-dB LTASS noise tracking (~56% target) over 10\u00d710 balanced blocks (~4 min)."
 };
 
+const COMPLETED_RUNS_STORAGE_KEY = "qVCV_completed_runs_v1";
+const COMPLETED_RUNS_MAX = 25;
+
 let state = "IDLE"; /* IDLE | PRACTICE | PRACTICE_DONE | GRADED | FINISHED */
 let currentMode = "standard_100";
 let currentRunUsedPractice = true;
@@ -59,6 +62,10 @@ let lastSessionSummary = null;
 let heatmapView = "counts"; /* "counts" | "pct" */
 let isWaitingForAudio = false;
 let stimOffsetTimestampMs = null;
+let hasDownloadedCurrentRun = true;
+let currentRunDateTimeStr = null;
+let currentRunCompletedIso = null;
+let currentRunBackupId = null;
 
 // Progress tracking
 let totalPhaseTrials = 0;
@@ -104,6 +111,9 @@ const qcBanner = document.getElementById("practice-qc-banner");
 const audGridEl = document.getElementById("audiogram-grid");
 const hmCountsBtn = document.getElementById("hm-counts-btn");
 const hmPctBtn = document.getElementById("hm-pct-btn");
+const savedRunsBox = document.getElementById("saved-runs-box");
+const savedRunsSelect = document.getElementById("saved-runs-select");
+const redownloadSavedBtn = document.getElementById("redownload-saved-btn");
 
 // Dialog Elements
 const instructionsModal = document.getElementById("instructions-modal");
@@ -183,7 +193,27 @@ calibBtn.addEventListener("click", () => {
 startBtn.addEventListener("click", () => requestPhaseStart(false));
 repeatPracticeBtn.addEventListener("click", () => requestPhaseStart(true));
 downloadBtn.addEventListener("click", downloadCSV);
-newRunBtn.addEventListener("click", () => returnToSetupKeepSettings(true));
+newRunBtn.addEventListener("click", () => {
+    if (state === "FINISHED" && !hasDownloadedCurrentRun) {
+        const proceed = window.confirm(
+            "You haven't clicked 'Download CSV Results' for this run yet.\n" +
+            "(A backup copy is saved under Completed Runs on Setup.)\n\n" +
+            "Return to Setup without downloading now?"
+        );
+        if (!proceed) return;
+    }
+    returnToSetupKeepSettings(true);
+});
+if (redownloadSavedBtn) {
+    redownloadSavedBtn.addEventListener("click", redownloadSelectedSavedRun);
+}
+
+window.addEventListener("beforeunload", (e) => {
+    if ((state === "GRADED" && trialResults.length > 0) || (state === "FINISHED" && !hasDownloadedCurrentRun)) {
+        e.preventDefault();
+        e.returnValue = "";
+    }
+});
 
 /* Instructions Modal Events */
 instructionsOkBtn.addEventListener("click", confirmInstructionsAndLaunch);
@@ -650,6 +680,10 @@ function beginGradedPhase() {
     isPaused = false;
     state = "GRADED";
     trialResults = [];
+    hasDownloadedCurrentRun = false;
+    currentRunDateTimeStr = null;
+    currentRunCompletedIso = null;
+    currentRunBackupId = null;
     resetConfusionMatrix();
 
     const isAdaptive = currentMode !== "standard_100";
@@ -717,6 +751,10 @@ function restartFromTrialOneKeepSettings() {
     state = "IDLE";
     practiceResults = [];
     trialResults = [];
+    hasDownloadedCurrentRun = true;
+    currentRunDateTimeStr = null;
+    currentRunCompletedIso = null;
+    currentRunBackupId = null;
     resetConfusionMatrix();
     openInstructionsModal(currentRunUsedPractice ? "PRACTICE" : "GRADED");
 }
@@ -937,6 +975,7 @@ function endPhase() {
         resultsArea.classList.remove("hidden");
         renderClinicalSummary();
         renderHeatmap();
+        archiveCompletedRunBackup();
     }
 }
 
@@ -1094,11 +1133,20 @@ function renderHeatmap() {
     container.innerHTML = html;
 }
 
-/* --- CSV EXPORT (Date + HHMM Timestamp on Both Fixed & Adaptive Runs) --- */
+/* --- CSV EXPORT & 25-RUN LOCAL BACKUP (Exact 13-Column Schema) --- */
 
-function downloadCSV() {
+function formatRunDateTimeStr(date) {
+    const yyyy = date.getFullYear();
+    const mm = String(date.getMonth() + 1).padStart(2, "0");
+    const dd = String(date.getDate()).padStart(2, "0");
+    const hh = String(date.getHours()).padStart(2, "0");
+    const min = String(date.getMinutes()).padStart(2, "0");
+    return `${yyyy}${mm}${dd}_${hh}${min}`;
+}
+
+function buildCurrentRunCsvArtifact() {
     let pId = document.getElementById("participant-id").value.trim() || "UNKNOWN";
-    pId = pId.replace(/[^A-Za-z0-9_-]/g, "");
+    pId = pId.replace(/[^A-Za-z0-9_-]/g, "") || "UNKNOWN";
     const earFull = earSelect.value;
     const earCode = earFull.charAt(0); /* L, R, or B */
     const cond = condSelect.value;     /* Unaided or Aided */
@@ -1127,13 +1175,12 @@ function downloadCSV() {
         );
     });
 
-    const date = new Date();
-    const yyyy = date.getFullYear();
-    const mm = String(date.getMonth() + 1).padStart(2, "0");
-    const dd = String(date.getDate()).padStart(2, "0");
-    const hh = String(date.getHours()).padStart(2, "0");
-    const min = String(date.getMinutes()).padStart(2, "0");
-    const dateTimeStr = `${yyyy}${mm}${dd}_${hh}${min}`;
+    if (!currentRunDateTimeStr) {
+        const now = new Date();
+        currentRunDateTimeStr = formatRunDateTimeStr(now);
+        currentRunCompletedIso = now.toISOString();
+    }
+    const dateTimeStr = currentRunDateTimeStr;
 
     /* Include date + HHMM timestamp on ALL tests (both Fixed Standard and Adaptive):
      *   Standard Unaided : qVCV_NH001_L_20261119_1105.csv
@@ -1146,7 +1193,21 @@ function downloadCSV() {
     const extraTag = tagParts.length > 0 ? `_${tagParts.join("_")}` : "";
     const filename = `qVCV_${pId}_${earCode}${extraTag}_${dateTimeStr}.csv`;
 
-    const blob = new Blob([rows.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" });
+    return {
+        pId,
+        earFull,
+        earCode,
+        cond,
+        mode: currentMode,
+        dateTimeStr,
+        completedAtIso: currentRunCompletedIso || new Date().toISOString(),
+        filename,
+        csvText: rows.join("\n") + "\n"
+    };
+}
+
+function triggerCsvDownload(filename, csvText) {
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -1156,3 +1217,115 @@ function downloadCSV() {
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
+
+function formatBackupLabel(art) {
+    const modeShort = art.mode === "adaptive_50" ? "ADP50" : art.mode === "adaptive_100" ? "ADP100" : "STD100";
+    const lossTxt = lastSessionSummary && Number.isFinite(lastSessionSummary.globalSnrLossDb)
+        ? `${fmtSignedDb(lastSessionSummary.globalSnrLossDb)} dB`
+        : "--";
+    return `${art.pId} (${art.earCode}, ${art.cond}, ${modeShort}) \u2022 ${lossTxt} \u2022 ${art.dateTimeStr}`;
+}
+
+function loadCompletedRunsBackup() {
+    try {
+        const raw = localStorage.getItem(COMPLETED_RUNS_STORAGE_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function saveCompletedRunsList(list) {
+    for (let keep = Math.min(list.length, COMPLETED_RUNS_MAX); keep >= 1; keep--) {
+        try {
+            localStorage.setItem(COMPLETED_RUNS_STORAGE_KEY, JSON.stringify(list.slice(0, keep)));
+            return;
+        } catch (_) {}
+    }
+}
+
+function archiveCompletedRunBackup() {
+    const art = buildCurrentRunCsvArtifact();
+    const backupId = `${art.filename}_${Date.now()}`;
+    currentRunBackupId = backupId;
+    const entry = {
+        id: backupId,
+        participantId: art.pId,
+        ear: art.earFull,
+        condition: art.cond,
+        mode: art.mode,
+        completedAtIso: art.completedAtIso,
+        filename: art.filename,
+        csvText: art.csvText,
+        label: formatBackupLabel(art),
+        downloaded: false
+    };
+    const all = loadCompletedRunsBackup().filter(x => x && x.id !== backupId);
+    all.unshift(entry);
+    saveCompletedRunsList(all);
+    refreshSavedRunsDropdown();
+}
+
+function markCompletedRunDownloaded(backupId, updatedArt) {
+    if (!backupId) return;
+    const all = loadCompletedRunsBackup();
+    let changed = false;
+    for (const item of all) {
+        if (item && item.id === backupId) {
+            item.downloaded = true;
+            if (updatedArt) {
+                item.participantId = updatedArt.pId;
+                item.ear = updatedArt.earFull;
+                item.condition = updatedArt.cond;
+                item.filename = updatedArt.filename;
+                item.csvText = updatedArt.csvText;
+                item.label = formatBackupLabel(updatedArt);
+            }
+            changed = true;
+        }
+    }
+    if (changed) {
+        saveCompletedRunsList(all);
+        refreshSavedRunsDropdown();
+    }
+}
+
+function refreshSavedRunsDropdown() {
+    if (!savedRunsBox || !savedRunsSelect) return;
+    const all = loadCompletedRunsBackup();
+    if (all.length === 0) {
+        savedRunsBox.classList.add("hidden");
+        savedRunsSelect.innerHTML = "";
+        return;
+    }
+    savedRunsBox.classList.remove("hidden");
+    savedRunsSelect.innerHTML = "";
+    all.forEach((item, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = (item.downloaded ? "" : "[Unsaved CSV] ") + (item.label || item.filename);
+        savedRunsSelect.appendChild(opt);
+    });
+}
+
+function redownloadSelectedSavedRun() {
+    if (!savedRunsSelect) return;
+    const idx = Number(savedRunsSelect.value);
+    const all = loadCompletedRunsBackup();
+    const picked = all[idx];
+    if (!picked || !picked.csvText) return;
+    picked.downloaded = true;
+    saveCompletedRunsList(all);
+    refreshSavedRunsDropdown();
+    triggerCsvDownload(picked.filename || "qVCV_backup.csv", picked.csvText);
+}
+
+function downloadCSV() {
+    const art = buildCurrentRunCsvArtifact();
+    hasDownloadedCurrentRun = true;
+    markCompletedRunDownloaded(currentRunBackupId, art);
+    triggerCsvDownload(art.filename, art.csvText);
+}
+
+refreshSavedRunsDropdown();

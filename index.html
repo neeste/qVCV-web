@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>qVCV - Consonant Confusion &amp; Suprathreshold Test</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=1.1.1">
 </head>
 <body>
     <dialog id="instructions-modal" class="qvcv-modal" aria-labelledby="instructions-modal-title">
@@ -86,6 +86,14 @@
                     <p class="aud-note">Enter known thresholds for Test Ear (even 0.5–4 kHz is sufficient) to separate Audibility Loss from Suprathreshold Clarity Deficit.</p>
                     <div id="audiogram-grid" class="audiogram-grid"></div>
                 </details>
+
+                <div id="saved-runs-box" class="saved-runs-box hidden">
+                    <label for="saved-runs-select" class="saved-runs-label">Completed Runs (Browser Backup):</label>
+                    <div class="saved-runs-row">
+                        <select id="saved-runs-select"></select>
+                        <button id="redownload-saved-btn" type="button" class="mini-btn">Re-Download CSV</button>
+                    </div>
+                </div>
             </div>
 
             <div id="calibration-box">
@@ -144,7 +152,7 @@
             </div>
         </div>
     </div>
-    <script src="qvcv_adaptive.js"></script>
-    <script src="app.js"></script>
+    <script src="qvcv_adaptive.js?v=1.1.1"></script>
+    <script src="app.js?v=1.1.1"></script>
 </body>
 </html>

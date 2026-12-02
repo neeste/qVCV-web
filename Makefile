@@ -9,6 +9,8 @@ FTP_DIR ?= qVCV
 
 WEB_FILES = index.html style.css qvcv_adaptive.js app.js Stimuli/ltass_noise.wav
 
+.PHONY: all noise test deploy
+
 all: test
 
 noise: sim/generate_ltass_noise_wav.py
@@ -18,6 +20,7 @@ test: qvcv_adaptive.js app.js
 	$(NODE) --check qvcv_adaptive.js
 	$(NODE) --check app.js
 	$(NODE) sim/test_js_adaptive_parity.mjs
+	$(NODE) sim/test_backup_guard.mjs
 
 # Uploads updated web files + ltass_noise.wav (use DEPLOY_ALL_WAVS=1 for a fresh directory)
 deploy:
